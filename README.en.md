@@ -104,6 +104,8 @@ curl -X POST http://127.0.0.1:10000/v1/chat/completions \
 
 When the model calls tools, non-streaming responses return `message.tool_calls` and streaming responses return `delta.tool_calls`.
 
+`/v1/chat/completions` requests — with or without `tools` — go straight to OpenCode's inference endpoint with the official client's request shape: tool definitions reach the model natively (real function calling, no text-contract in the system prompt), and quota errors (429) pass through as-is.
+
 ### Anthropic Messages API (/v1/messages)
 
 An endpoint for Claude SDK / Anthropic clients. Authentication uses the `x-api-key` header (`Authorization: Bearer` also works), and tool calls come back as `tool_use` content blocks.

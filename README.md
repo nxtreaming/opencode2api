@@ -104,6 +104,8 @@ curl -X POST http://127.0.0.1:10000/v1/chat/completions \
 
 模型决定调用工具时，非流式响应返回 `message.tool_calls`，流式响应返回 `delta.tool_calls`。
 
+带 `tools` 与不带 `tools` 的 `/v1/chat/completions` 请求都以官方客户端的请求形状直连 OpenCode 的 inference 端点：工具定义原样传给模型（原生 function calling，不再依赖系统提示里的文本约定），配额类错误（429）会原样透传。
+
 ### Anthropic Messages API（/v1/messages）
 
 面向 Claude SDK / Anthropic 客户端的端点。认证使用 `x-api-key` header（`Authorization: Bearer` 亦可用），模型决定调用工具时返回 `tool_use` 内容块。

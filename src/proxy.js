@@ -16,6 +16,7 @@ import { buildToolExposure } from './tool-runtime/router.js';
 import { validateToolCalls } from './tool-runtime/validator.js';
 import { PANEL_CSP, PANEL_HTML } from './panel-page.js';
 import { createUsageStore, defaultUsageFilePath } from './usage-persistence.js';
+import { buildZenDirectRequest, restoreClientToolNames } from './zen-direct/zen-direct.js';
 import {
     stripFunctionCallMarkup,
     parseExternalToolCallsFromText,
@@ -892,6 +893,7 @@ export function createApp(config) {
     const {
         API_KEY,
         API_KEYS,
+        ZEN_API_KEY = '',
         OPENCODE_SERVER_URL,
         OPENCODE_SERVER_PASSWORD,
         REQUEST_TIMEOUT_MS,
@@ -1416,7 +1418,9 @@ export function createApp(config) {
         internalAllowlistRequests: 0,
         disabledRequests: 0,
         discoveryFailures: 0,
-        fallbackToDisabled: 0
+        fallbackToDisabled: 0,
+        zenDirectRequests: 0,
+        zenDirectFailures: 0
     };
 
     const logInternalToolEvent = (event, details = {}) => {
@@ -1442,6 +1446,131 @@ export function createApp(config) {
             ...details
         });
     };
+
+    // --- Zen inference lane: native tool passthrough -------------------------
+    //
+    // Tool-carrying requests to free models ride this lane instead of the
+    // external-bridge text contract (see src/zen-direct/zen-direct.js for why
+    // the backend cannot carry client tools). The request the client sent is
+    // forwarded nearly verbatim — real tools, real tool_choice, real history —
+    // with only the free-tier shaping (official prompt, opaque tool names,
+    // appended official `read`) applied. Streaming responses pass through as
+    // SSE; non-stream responses are re-assembled from the stream.
+
+    const ZEN_INFERENCE_BASE_URL = (process.env.OPENCODE_ZEN_INFERENCE_URL || 'https://opencode.ai/inference/openai/v1').replace(/\/+$/, '');
+
+    // Sends one shaped request to the inference lane and returns the SSE reader
+    // plus the tool renames for the response path.
+    const openZenDirectStream = async ({ body, signal, headers = {} }) => {
+        const shaped = buildZenDirectRequest({
+            body,
+            zenApiKey: ZEN_API_KEY,
+            inferenceBaseUrl: ZEN_INFERENCE_BASE_URL,
+            headers
+        });
+        const response = await fetch(shaped.url, {
+            method: 'POST',
+            headers: shaped.headers,
+            body: shaped.body,
+            signal
+        });
+        if (!response.ok) {
+            const text = await response.text().catch(() => '');
+            let message = text.slice(0, 1000);
+            try { message = JSON.parse(text)?.error?.message || message; } catch { /* keep raw */ }
+            const error = new Error(message || `Zen inference lane returned ${response.status}`);
+            error.statusCode = response.status;
+            throw error;
+        }
+        return { response, renames: shaped.renames };
+    };
+
+    // Pumps the upstream SSE stream to the client, restoring client tool names
+    // in every frame. Returns the collected assistant content and usage.
+    const pumpZenDirectSse = async ({ upstream, renames, res, id, model, onUsage }) => {
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let sawData = false;
+        let finishReason = null;
+        const message = { role: 'assistant', content: '', tool_calls: [], reasoning_content: '' };
+        const toolCallAcc = new Map();
+        let usage = null;
+        let done = false;
+
+        const handleFrame = (data) => {
+            if (data === '[DONE]') { done = true; return; }
+            let frame;
+            try { frame = JSON.parse(data); } catch { return; }
+            if (frame.error) {
+                const error = new Error(frame.error.message || 'stream error');
+                error.statusCode = frame.error.type === 'FreeUsageLimitError' ? 429 : 502;
+                throw error;
+            }
+            sawData = true;
+            restoreClientToolNames(frame, renames);
+            for (const choice of frame.choices || []) {
+                if (choice.finish_reason) finishReason = choice.finish_reason;
+                const delta = choice.delta || {};
+                if (typeof delta.content === 'string') message.content += delta.content;
+                if (typeof delta.reasoning_content === 'string') message.reasoning_content += delta.reasoning_content;
+                if (choice.message?.tool_calls) {
+                    for (const call of choice.message.tool_calls) {
+                        toolCallAcc.set(call.id || `call_${toolCallAcc.size + 1}`, call);
+                    }
+                }
+                for (const part of delta.tool_calls || []) {
+                    // A streaming call is identified by its id when present and
+                    // by its index otherwise; both keys must resolve to the
+                    // same accumulator so fragments join in order.
+                    const indexKey = part.index !== undefined ? `index_${part.index}` : null;
+                    let acc = (part.id && toolCallAcc.get(part.id)) || (indexKey && toolCallAcc.get(indexKey));
+                    if (!acc) {
+                        acc = {
+                            id: part.id || `call_${toolCallAcc.size + 1}`,
+                            type: 'function',
+                            function: { name: '', arguments: '' }
+                        };
+                    }
+                    if (part.id) acc.id = part.id;
+                    if (part.function?.name) acc.function.name += part.function.name;
+                    if (part.function?.arguments) acc.function.arguments += part.function.arguments;
+                    toolCallAcc.set(acc.id, acc);
+                    if (indexKey) toolCallAcc.set(indexKey, acc);
+                }
+            }
+            if (frame.usage) usage = frame.usage;
+            if (res && !res.destroyed) {
+                res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            }
+        };
+
+        while (true) {
+            const { value, done: streamDone } = await reader.read();
+            if (value) {
+                buffer += decoder.decode(value, { stream: true });
+                let index;
+                while ((index = buffer.indexOf('\n')) >= 0) {
+                    const line = buffer.slice(0, index).replace(/\r$/, '');
+                    buffer = buffer.slice(index + 1);
+                    if (line.startsWith('data:')) handleFrame(line.slice(5).trim());
+                }
+            }
+            if (streamDone) break;
+        }
+        if (buffer.startsWith('data:')) handleFrame(buffer.slice(5).trim());
+
+        // index_* aliases collapse into their id-keyed accumulator.
+        message.tool_calls = [...new Map(
+            [...toolCallAcc.values()].map((call) => [call.id, call])
+        ).values()].filter((call) => call.function?.name);
+        if (!message.content && message.tool_calls.length === 0 && !message.reasoning_content) {
+            message.content = '';
+        }
+        if (usage && onUsage) onUsage(usage);
+        return { message, finishReason, usage, sawData, id };
+    };
+
 
     const getBackendToolIds = async () => {
         if (cachedToolIds && Date.now() - cachedToolIdsAt < TOOL_IDS_CACHE_MS) {
@@ -2462,6 +2591,124 @@ export function createApp(config) {
                         resolutionPath: internalToolContext.resolutionPath,
                         resultingMode: internalToolContext.resultingMode
                     });
+
+                    // Every opencode-provider chat request rides the Zen
+                    // inference lane directly (#26), dressed as the official
+                    // CLI (see zen-direct.js): the 1.x backend cannot carry
+                    // client tools at all, and the disguise removes the need
+                    // for the backend's session pipeline on this route — real
+                    // tools, real usage, prompt-cache affinity per
+                    // conversation. Other providers keep the backend pipeline.
+                    if (pID === 'opencode') {
+                        internalToolMetrics.zenDirectRequests += 1;
+                        logInternalToolEvent('zen-direct-selected', { model: `${pID}/${mID}`, tools: tools.length });
+                        const directBody = {
+                            model: mID,
+                            messages,
+                            ...(tools.length > 0 && { tools }),
+                            ...(tool_choice !== undefined && { tool_choice }),
+                            ...(typeof temperature === 'number' && { temperature }),
+                            ...((typeof max_tokens === 'number' || typeof req.body.max_completion_tokens === 'number') && {
+                                max_tokens: typeof max_tokens === 'number' ? max_tokens : req.body.max_completion_tokens
+                            }),
+                            ...(typeof top_p === 'number' && { top_p }),
+                            ...(stop && { stop }),
+                            ...(requestParams.reasoning_effort && { reasoning_effort: requestParams.reasoning_effort })
+                        };
+                        try {
+                            const direct = await openZenDirectStream({
+                                body: directBody,
+                                signal: clientAbort.signal,
+                                headers: {
+                                    'x-opencode-session': req.headers['x-opencode-session'],
+                                    'x-opencode-session-id': req.headers['x-opencode-session-id'],
+                                    'x-session-affinity': req.headers['x-session-affinity'],
+                                    'x-session-id': req.headers['x-session-id'],
+                                    'conversation-id': req.headers['conversation-id']
+                                }
+                            });
+                            if (stream) {
+                                res.setHeader('Content-Type', 'text/event-stream');
+                                res.setHeader('Cache-Control', 'no-cache');
+                                const result = await pumpZenDirectSse({
+                                    upstream: direct.response,
+                                    renames: direct.renames,
+                                    res,
+                                    id,
+                                    onUsage: (usage) => meterUsage({
+                                        promptTokens: usage.prompt_tokens || 0,
+                                        completionTokens: usage.completion_tokens || 0
+                                    })
+                                });
+                                if (!res.destroyed) {
+                                    res.write('data: [DONE]\n\n');
+                                    res.end();
+                                }
+                                return;
+                            }
+                            // Non-stream: collect from the forced stream and
+                            // answer with a single chat.completion object.
+                            const { message: assistant, finishReason, usage } = await pumpZenDirectSse({
+                                upstream: direct.response,
+                                renames: direct.renames,
+                                res: null,
+                                id
+                            });
+                            meterUsage({
+                                promptTokens: usage?.prompt_tokens || 0,
+                                completionTokens: usage?.completion_tokens || 0
+                            });
+                            return res.json({
+                                id,
+                                object: 'chat.completion',
+                                created: Math.floor(Date.now() / 1000),
+                                model: `${pID}/${mID}`,
+                                choices: [{
+                                    index: 0,
+                                    message: {
+                                        role: 'assistant',
+                                        content: assistant.content || null,
+                                        ...(assistant.reasoning_content ? { reasoning_content: assistant.reasoning_content } : {}),
+                                        ...(assistant.tool_calls.length > 0 ? { tool_calls: assistant.tool_calls } : {})
+                                    },
+                                    finish_reason: finishReason || (assistant.tool_calls.length > 0 ? 'tool_calls' : 'stop')
+                                }],
+                                usage: {
+                                    prompt_tokens: usage?.prompt_tokens || 0,
+                                    completion_tokens: usage?.completion_tokens || 0,
+                                    total_tokens: usage?.total_tokens || 0,
+                                    ...(usage?.prompt_tokens_details ? { prompt_tokens_details: usage.prompt_tokens_details } : {}),
+                                    ...(usage?.completion_tokens_details ? { completion_tokens_details: usage.completion_tokens_details } : {})
+                                }
+                            });
+                        } catch (directError) {
+                            if (clientGone || res.destroyed) return;
+                            internalToolMetrics.zenDirectFailures += 1;
+                            logInternalToolEvent('zen-direct-failed', { error: directError.message });
+                            // A quota or gate verdict (429/403) applies to the
+                            // tier itself; the backend fallback would hit the
+                            // same wall and bury the real error. Pass it on.
+                            if (directError.statusCode === 429 || directError.statusCode === 403) {
+                                if (!res.headersSent) {
+                                    return res.status(directError.statusCode).json({
+                                        error: {
+                                            message: directError.message,
+                                            type: 'upstream_error',
+                                            code: directError.statusCode
+                                        }
+                                    });
+                                }
+                                if (!res.destroyed) {
+                                    res.write(`data: ${JSON.stringify({ error: { message: directError.message } })}\n\n`);
+                                    res.end();
+                                }
+                                return;
+                            }
+                            // Anything else (network, 5xx) degrades to the
+                            // backend bridge instead of failing the request.
+                            console.warn('[Proxy] Zen inference lane failed, falling back to the bridge:', directError.message);
+                        }
+                    }
 
                     // Ensure backend is running
                     await ensureBackend(config);
