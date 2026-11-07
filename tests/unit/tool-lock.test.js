@@ -45,6 +45,12 @@ const backend = http.createServer((req, res) => {
 await new Promise((resolve) => backend.listen(0, '127.0.0.1', resolve));
 afterAll(() => backend.close());
 
+// The Zen inference lane points at a dead local port: the direct lane fails
+// with a network error and each request falls back to the backend pipeline
+// these tests exercise. (The lane has its own suite with a mock lane server.)
+process.env.OPENCODE_ZEN_INFERENCE_URL = 'http://127.0.0.1:9/v1';
+jest.spyOn(console, 'warn').mockImplementation(() => { });
+
 const baseConfig = {
     PORT: 10000,
     API_KEY: 'k',
