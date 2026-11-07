@@ -1,4 +1,6 @@
-FROM node:lts-slim
+# Pinned to the 2026-10-20 security release: the floating lts tag lagged
+# behind it, leaving the image exposed to CVE-2026-105482/105483/106069/111497.
+FROM node:24.22.1-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
